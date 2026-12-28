@@ -24,8 +24,28 @@ import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
-/** 客户端 exe 的可能名字：国际版 / 国内版（WorkBuddyAI.exe）/ 旧名 CodeBuddy。 */
-const EXE_NAME_RE = /^(?:workbuddy(?:\s*ai)?|codebuddy(?:\s*ai)?)\.exe$/i;
+/**
+ * 客户端 exe 的可能名字：国际版 / 国内版（WorkBuddyAI.exe）/ 旧名 CodeBuddy。
+ *
+ * **必须也认 `-app.exe`**：5.12.x 起 Windows 安装器把客户端拆成两个 exe ——
+ *
+ *   <安装目录>\WorkBuddy.exe            545 KB   .NET 启动器（真正干活的不是它）
+ *   <安装目录>\versions\5.12.3\WorkBuddy-app.exe   ≈195 MB  Electron 本体
+ *
+ * 只有 `WorkBuddy.exe` 时才读得出"这是 WorkBuddy"，但拿它去跑
+ * `ELECTRON_RUN_AS_NODE` 取凭据会失败 —— 它不是 Electron，`-e` 参数被当成
+ * 自己的命令行，进程秒退，日志里只剩 `activation-log` / `unparsable payload`。
+ * 后果是桥起得来、`/health` 却报 `no usable credential`，面板上这个号就"不存在"。
+ */
+const EXE_NAME_RE = /^(?:workbuddy(?:\s*ai)?|codebuddy(?:\s*ai)?)(?:[-\s]?app)?\.exe$/i;
+
+/**
+ * 只匹配 Electron 本体那个 `-app.exe`。
+ *
+ * 扫描/静态候选里两种 exe 会同时命中，**必须让 `-app.exe` 排在前面**：
+ * 调用方一律取 `find(existsSync)` 的第一个，顺序决定拿哪个去取凭据。
+ */
+const APP_EXE_NAME_RE = /^(?:workbuddy(?:\s*ai)?|codebuddy(?:\s*ai)?)[-\s]?app\.exe$/i;
 
 /** 目录名含这些词 → 该目录就是客户端安装目录（如 WorkbuddyInternational）。 */
 const DIR_KEYWORD_RE = /workbuddy|codebuddy/i;
@@ -67,15 +87,51 @@ function listDirs(dir, budget) {
   }
 }
 
-/** 直接位于 dir 下的客户端 exe（有则返回完整路径）。 */
+/** 直接位于 dir 下的客户端 exe（有则返回完整路径）。`-app.exe` 优先。 */
 function exeInDir(dir) {
   try {
-    const hit = readdirSync(dir, { withFileTypes: true })
-      .find((e) => !e.isDirectory() && EXE_NAME_RE.test(e.name));
-    return hit ? join(dir, hit.name) : '';
+    const hits = readdirSync(dir, { withFileTypes: true })
+      .filter((e) => !e.isDirectory() && EXE_NAME_RE.test(e.name))
+      /* Electron 本体（WorkBuddy-app.exe）排启动器（WorkBuddy.exe）前面 */
+      .sort((a, b) => Number(APP_EXE_NAME_RE.test(b.name)) - Number(APP_EXE_NAME_RE.test(a.name)));
+    return hits.length ? join(dir, hits[0].name) : '';
   } catch {
     return '';
   }
+}
+
+/**
+ * `<安装目录>\versions\<版本号>\` 里的客户端 exe（新版安装布局）。
+ *
+ * 5.12.x 把 Electron 本体塞进 `versions\<ver>\`，安装目录根下只剩 .NET
+ * 启动器。版本目录按自然序倒排，取最新的那个 —— 多版本共存时老版本可能
+ * 已经被卸载了一半，exe 还在但 resources 没了。
+ */
+function versionedExeInDir(dir) {
+  const versions = join(dir, 'versions');
+  let names = [];
+  try {
+    names = readdirSync(versions, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  } catch {
+    return '';
+  }
+  for (const name of names) {
+    const hit = exeInDir(join(versions, name));
+    if (hit) return hit;
+  }
+  return '';
+}
+
+/**
+ * 一个安装目录里真正该用的客户端 exe：先看 `versions\<ver>\`，再退回根目录。
+ *
+ * 扫描路径上所有"目录 → exe"的判定都走这里，否则会拿到 .NET 启动器。
+ */
+function clientExeInInstallDir(dir) {
+  return versionedExeInDir(dir) || exeInDir(dir);
 }
 
 /** 存在盘符列表（C:–Z:）。跳过的盘符如未挂载，existsSync 立即返回 false。 */
@@ -118,20 +174,20 @@ function doScan() {
       const p1 = join(drive, name1);
       if (DIR_KEYWORD_RE.test(name1)) {
         // E:\App\WorkbuddyInternational\WorkBuddy.exe（盘根一级就是安装目录）
-        push(exeInDir(p1));
+        push(clientExeInInstallDir(p1));
         // 再看一层：WorkBuddy\app\WorkBuddy.exe 这类"外壳目录"
-        for (const name2 of listDirs(p1, budget)) push(exeInDir(join(p1, name2)));
+        for (const name2 of listDirs(p1, budget)) push(clientExeInInstallDir(join(p1, name2)));
       } else if (DESCEND_RE.test(name1)) {
         for (const name2 of listDirs(p1, budget)) {
           const p2 = join(p1, name2);
           if (DIR_KEYWORD_RE.test(name2)) {
             // E:\App\WorkbuddyInternational\WorkBuddy.exe
-            push(exeInDir(p2));
-            for (const name3 of listDirs(p2, budget)) push(exeInDir(join(p2, name3)));
+            push(clientExeInInstallDir(p2));
+            for (const name3 of listDirs(p2, budget)) push(clientExeInInstallDir(join(p2, name3)));
           } else if (DESCEND_RE.test(name2)) {
             // C:\Program Files\Tencent\WorkBuddy\WorkBuddy.exe
             for (const name3 of listDirs(p2, budget)) {
-              if (DIR_KEYWORD_RE.test(name3)) push(exeInDir(join(p2, name3)));
+              if (DIR_KEYWORD_RE.test(name3)) push(clientExeInInstallDir(join(p2, name3)));
             }
           }
         }
@@ -228,7 +284,12 @@ export function staticWorkBuddyExeCandidates({ platform = process.platform, env 
   if (explicit) out.push(explicit);
 
   if (platform === 'win32') {
-    const names = ['WorkBuddy.exe', 'WorkBuddyAI.exe', 'CodeBuddy.exe'];
+    /*
+     * 顺序即优先级：`-app.exe`（Electron 本体）必须排在启动器前面。
+     * 调用方取的是第一个 existsSync 的候选，拿错 exe 就取不到凭据。
+     */
+    const names = ['WorkBuddy-app.exe', 'WorkBuddyAI-app.exe', 'CodeBuddy-app.exe',
+      'WorkBuddy.exe', 'WorkBuddyAI.exe', 'CodeBuddy.exe'];
     const roots = [
       env.LOCALAPPDATA && join(env.LOCALAPPDATA, 'Programs'),
       env.ProgramFiles,
@@ -236,13 +297,22 @@ export function staticWorkBuddyExeCandidates({ platform = process.platform, env 
     ].filter(Boolean);
     for (const root of roots) {
       for (const dir of ['WorkBuddy', 'WorkBuddy AI', 'WorkBuddyAI', 'CodeBuddy']) {
-        for (const name of names) out.push(join(root, dir, name));
+        const install = join(root, dir);
+        /*
+         * 新版布局：Electron 本体在 `versions\<ver>\` 下，安装目录根只有启动器。
+         * 必须显式探一层，否则静态候选全部指向那个 545 KB 的 .NET 壳。
+         */
+        const versioned = versionedExeInDir(install);
+        if (versioned) out.push(versioned);
+        for (const name of names) out.push(join(install, name));
       }
     }
     // 已知的自定义安装历史（本项目用户群常见于非默认盘）
-    out.push('E:\\App\\WorkBuddy\\WorkBuddy.exe');
-    out.push('E:\\App\\WorkBuddy\\WorkBuddyAI.exe');
-    out.push('D:\\App\\WorkBuddy\\WorkBuddy.exe');
+    for (const install of ['E:\\App\\WorkBuddy', 'D:\\App\\WorkBuddy']) {
+      const versioned = versionedExeInDir(install);
+      if (versioned) out.push(versioned);
+      out.push(join(install, 'WorkBuddy-app.exe'));
+    }
   } else if (platform === 'darwin') {
     for (const app of [
       '/Applications/WorkBuddy.app',
@@ -347,10 +417,15 @@ export function extractExePathsFromSignals(signal) {
     const v = String(p || '').trim();
     if (v && !out.includes(v)) out.push(v);
   };
-  for (const p of asArray(signal?.procs)) {
-    const base = basename(String(p || ''));
-    if (EXE_NAME_RE.test(base)) push(p);
-  }
+  /*
+   * 进程镜像路径：客户端在跑的时候最准。`-app.exe`（Electron 本体）优先 ——
+   * 新版安装布局下启动器 `WorkBuddy.exe` 也常驻，取到它就没有凭据。
+   */
+  const procHits = asArray(signal?.procs)
+    .filter((p) => EXE_NAME_RE.test(basename(String(p || ''))))
+    .sort((a, b) => Number(APP_EXE_NAME_RE.test(basename(String(b || ''))))
+      - Number(APP_EXE_NAME_RE.test(basename(String(a || '')))));
+  for (const p of procHits) push(p);
   for (const rec of asArray(signal?.reg)) {
     // 三个字段都要尝试（而非短路取值）：icon 可能指向无关程序甚至系统图标，
     // 此时 uninst（卸载器路径）是唯一线索。形态示例：
@@ -365,8 +440,8 @@ export function extractExePathsFromSignals(signal) {
         push(exe);
         continue;
       }
-      // 卸载器/图标与客户端同目录：从目录里找本体
-      const hit = exeInDir(dirname(exe));
+      // 卸载器/图标与客户端同目录：从目录里找本体（含 versions\<ver>\ 布局）
+      const hit = clientExeInInstallDir(dirname(exe));
       if (hit) push(hit);
     }
   }
@@ -437,10 +512,12 @@ export function findWorkBuddyExe() {
  * **后装的会把前一套的 resources 覆盖掉**，前一套的 exe 就成了跑错版本的壳。
  */
 function clientProductOf(exePath) {
+  /* `-app.exe` 是同一产品的 Electron 本体，产品标识必须一致，不然后面的
+     「两套产品装进同一目录」判定会把自家新布局误报成冲突。 */
   const base = basename(String(exePath || '')).toLowerCase();
-  if (/^workbuddy\s*ai\.exe$/.test(base)) return 'workbuddy-ai';
-  if (/^workbuddy\.exe$/.test(base)) return 'workbuddy';
-  if (/^codebuddy(?:\s*ai)?\.exe$/.test(base)) return 'codebuddy';
+  if (/^workbuddy\s*ai(?:-app)?\.exe$/.test(base)) return 'workbuddy-ai';
+  if (/^workbuddy(?:-app)?\.exe$/.test(base)) return 'workbuddy';
+  if (/^codebuddy(?:\s*ai)?(?:-app)?\.exe$/.test(base)) return 'codebuddy';
   return '';
 }
 

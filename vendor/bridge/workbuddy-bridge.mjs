@@ -194,6 +194,20 @@ const SEARCH_FRESHNESS_RE = /^(?:d(?:[1-9]|[12]\d|30)?|m(?:[1-9]|1[0-2])?|y[1-5]
 const REFRESH_SKEW_MS = 5 * 60 * 1000;
 const REFRESH_COOLDOWN_MS = 15 * 1000;
 /**
+ * 令牌**主动**续期（不等请求来触发）。
+ *
+ * 桥原先只在「用到」的时候续：对话前 5 分钟、上游 401 重试、目录刷新。
+ * 号池里平时不用的号于是可能一放好几天 —— 访问令牌过期后，面板读积分
+ * 一律 401，看起来像「号没了」，其实只是没人碰它。
+ *
+ * 这个 tick 补的正是那一块：剩余寿命低于 LEAD 就主动续一次。
+ * WORKBUDDY_TOKEN_REFRESH=0 可关掉。
+ */
+const TOKEN_REFRESH_ENABLED = process.env.WORKBUDDY_TOKEN_REFRESH !== '0';
+const TOKEN_REFRESH_INTERVAL_MS = numEnv('WORKBUDDY_TOKEN_REFRESH_INTERVAL_MS', 10 * 60 * 1000, { min: 30_000 });
+const TOKEN_REFRESH_LEAD_MS = numEnv('WORKBUDDY_TOKEN_REFRESH_LEAD_MS', 12 * 3600 * 1000, { min: 60_000 });
+const TOKEN_REFRESH_KICK_MS = numEnv('WORKBUDDY_TOKEN_REFRESH_KICK_MS', 20_000, { min: 0 });
+/**
  * 非确定性 400（code 11133）的退避表（毫秒）。
  *
  * `WORKBUDDY_TRANSIENT_400_DELAYS` 可覆盖（逗号分隔），空值 = 用默认。
@@ -428,8 +442,16 @@ const TRANSPORT_RETRY_DELAY_MS = numEnv('WORKBUDDY_TRANSPORT_RETRY_MS', 250, { m
  *     `WORKBUDDY_5XX_RETRY_DELAY_MS` 覆盖（测试把它压到毫秒级）。
  *   · 重试是**原样重发**（同一份 body / 同一组请求头），不会重新组装请求。
  */
-const UPSTREAM_5XX_RETRIES = numEnv('WORKBUDDY_5XX_RETRY', 1, { min: 0, max: 5, integer: true });
+const UPSTREAM_5XX_RETRIES = numEnv('WORKBUDDY_5XX_RETRY', 2, { min: 0, max: 5, integer: true });
 const UPSTREAM_5XX_RETRY_DELAY_MS = numEnv('WORKBUDDY_5XX_RETRY_DELAY_MS', 500, { min: 0 });
+/**
+ * 单次 5xx 重试前最多等多久。
+ *
+ * 上游的 `retry_policy.retry_after` 是 10s 量级；再长就不该在桥这层干等了
+ * （客户端早就断开，或宿主自己的重试已经接上）。30s 兜住"上游明确说多久"，
+ * 又不会把一次注定失败的请求拖成分钟级。
+ */
+const UPSTREAM_5XX_RETRY_MAX_WAIT_MS = numEnv('WORKBUDDY_5XX_RETRY_MAX_WAIT_MS', 30_000, { min: 0 });
 const UPSTREAM_5XX_RETRY_STATUSES = new Set([500, 502, 503, 504]);
 
 /**
@@ -483,10 +505,30 @@ function upstreamRetryAfterMs(res, bodyText) {
   }
   try {
     const j = JSON.parse(bodyText);
-    for (const key of ['retry_after_ms', 'retryAfterMs', 'retry_after']) {
+    // 带 `_ms` 的显式毫秒字段优先
+    for (const key of ['retry_after_ms', 'retryAfterMs']) {
       const n = Number(j?.[key]);
       if (Number.isFinite(n) && n > 0) return n;
     }
+    /*
+     * 裸 `retry_after` 按 **HTTP 语义＝秒** 解释。
+     *
+     * 原先把它当毫秒返回，于是 `{"retry_after":5}` 只等 5 毫秒 —— 与同一函数
+     * 里响应头 `retry-after: 5`（按秒算）自相矛盾。实际上游的该字段都是秒。
+     */
+    const bareAfter = Number(j?.retry_after);
+    if (Number.isFinite(bareAfter) && bareAfter > 0) return bareAfter * 1000;
+    /*
+     * 模型服务的 5xx 把提示放在了**嵌套**位置：
+     *   {"code":10000,"msg":"invoke model error",
+     *    "retry_policy":{"retry":true,"retry_after":10}}
+     * 这里原先只看顶层字段，于是这个 10 秒的提示从来没被读到过 ——
+     * 桥按自己的 500ms 重试，一次 500 的抖动就变成用户可见的失败
+     * （2026-12-08 全账号同时报错的直接原因之一）。
+     * `retry_policy.retry_after` 以**秒**为单位。
+     */
+    const policyAfter = Number(j?.retry_policy?.retry_after ?? j?.retryPolicy?.retry_after);
+    if (Number.isFinite(policyAfter) && policyAfter > 0) return policyAfter * 1000;
   } catch { /* body 不是 JSON：没有提示 */ }
   return null;
 }
@@ -1291,7 +1333,18 @@ let memoryAuth = null; // refreshed in-process; the desktop file is never rewrit
 // 探测顺序：显式覆盖 → 默认位置 → 磁盘浅扫描 → 系统信号兜底（进程路径 +
 // 注册表安装记录，见下方）。与 lib/find-workbuddy.mjs 是同一套算法（桥刻意
 // 保持自包含单文件、不 import 本项目模块；改动时两边需同步）。
-const WB_EXE_NAME_RE = /^(?:workbuddy(?:\s*ai)?|codebuddy(?:\s*ai)?)\.exe$/i;
+/*
+ * 5.12.x 起 Windows 客户端改成了「启动器 + 版本目录」的形状：
+ *   <LOCALAPPDATA>\Programs\WorkBuddy\WorkBuddy.exe          545 KB 的 .NET 启动器
+ *   <LOCALAPPDATA>\Programs\WorkBuddy\versions\5.12.3\WorkBuddy-app.exe  真正的 Electron
+ * 启动器不是 Electron 宿主，用 ELECTRON_RUN_AS_NODE 跑它只会打印
+ * `activation-log launch …` 并转手拉起子进程 —— stdout 不是 JSON，取密钥必然
+ * 失败（症状：`unparsable payload: Unexpected token 'a'`，主账号被判成
+ * no usable credential）。所以 `-app` 后缀要被认，且**优先**。
+ */
+const WB_EXE_NAME_RE = /^(?:workbuddy(?:\s*ai)?|codebuddy(?:\s*ai)?)(?:[-\s]?app)?\.exe$/i;
+/** 版本目录里那个真正的 Electron 宿主（比启动器更可信，排前面试）。 */
+const WB_APP_EXE_NAME_RE = /^(?:workbuddy(?:\s*ai)?|codebuddy(?:\s*ai)?)[-\s]?app\.exe$/i;
 const WB_DIR_KEYWORD_RE = /workbuddy|codebuddy/i;
 const WB_DESCEND_RE = /^(?:app|apps|application|applications|program|programs|program files(?:\s*\(x86\))?|software|soft|tools?|tencent|portable|green|dev|develop|development|应用|软件)$/i;
 const WB_SCAN_MAX_DIRS = 400;
@@ -1315,15 +1368,46 @@ function wbListDirs(dir, budget) {
   }
 }
 
-/** Direct child of `dir` that looks like the client binary (full path or ''). */
+/**
+ * Direct child of `dir` that looks like the client binary (full path or '').
+ *
+ * 同目录里可能既有启动器 `WorkBuddy.exe` 又有 `WorkBuddy-app.exe`（安装根）
+ * —— 后者才是 Electron 宿主。`readdirSync` 的返回顺序不保证，先按
+ * 「-app 优先」排一遍，避免稳定地选中那个不能取密钥的启动器。
+ */
 function wbExeInDir(dir) {
   try {
-    const hit = readdirSync(dir, { withFileTypes: true })
-      .find((e) => !e.isDirectory() && WB_EXE_NAME_RE.test(e.name));
-    return hit ? join(dir, hit.name) : '';
+    const exes = readdirSync(dir, { withFileTypes: true })
+      .filter((e) => !e.isDirectory() && WB_EXE_NAME_RE.test(e.name))
+      .map((e) => e.name)
+      .sort((a, b) => Number(WB_APP_EXE_NAME_RE.test(b)) - Number(WB_APP_EXE_NAME_RE.test(a)));
+    return exes.length ? join(dir, exes[0]) : '';
   } catch {
     return '';
   }
+}
+
+/** `<installDir>/versions/<ver>/…` 下的 Electron 宿主（5.12+ 的分版本布局）。 */
+function wbVersionedExeInDir(dir) {
+  const versionsDir = join(dir, 'versions');
+  let versions;
+  try {
+    versions = readdirSync(versionsDir, { withFileTypes: true }).filter((e) => e.isDirectory());
+  } catch {
+    return '';
+  }
+  // 版本号降序：装了多个版本时优先最新的那个（与客户端选择一致）
+  versions.sort((a, b) => String(b.name).localeCompare(String(a.name), undefined, { numeric: true }));
+  for (const v of versions) {
+    const hit = wbExeInDir(join(versionsDir, v.name));
+    if (hit) return hit;
+  }
+  return '';
+}
+
+/** 一个安装目录里的候选：优先版本目录里的宿主，其次根目录（老布局）。 */
+function wbClientExeInInstallDir(dir) {
+  return wbVersionedExeInDir(dir) || wbExeInDir(dir);
 }
 
 /** 磁盘浅扫描：盘根 → {App | Program Files | Tencent | …} → {含 workbuddy 的目录} → exe。 */
@@ -1351,18 +1435,20 @@ function wbScan() {
       const p1 = join(drive, name1);
       if (WB_DIR_KEYWORD_RE.test(name1)) {
         // E:\App\WorkbuddyInternational\WorkBuddy.exe
-        push(wbExeInDir(p1));
-        for (const name2 of wbListDirs(p1, budget)) push(wbExeInDir(join(p1, name2)));
+        // 5.12+ 的安装根只有启动器，真正宿主在 versions\<ver>\ 里 ——
+        // 由 wbClientExeInInstallDir 二选一，别把启动器当宿主。
+        push(wbClientExeInInstallDir(p1));
+        for (const name2 of wbListDirs(p1, budget)) push(wbClientExeInInstallDir(join(p1, name2)));
       } else if (WB_DESCEND_RE.test(name1)) {
         for (const name2 of wbListDirs(p1, budget)) {
           const p2 = join(p1, name2);
           if (WB_DIR_KEYWORD_RE.test(name2)) {
-            push(wbExeInDir(p2));
-            for (const name3 of wbListDirs(p2, budget)) push(wbExeInDir(join(p2, name3)));
+            push(wbClientExeInInstallDir(p2));
+            for (const name3 of wbListDirs(p2, budget)) push(wbClientExeInInstallDir(join(p2, name3)));
           } else if (WB_DESCEND_RE.test(name2)) {
             // C:\Program Files\Tencent\WorkBuddy\WorkBuddy.exe
             for (const name3 of wbListDirs(p2, budget)) {
-              if (WB_DIR_KEYWORD_RE.test(name3)) push(wbExeInDir(join(p2, name3)));
+              if (WB_DIR_KEYWORD_RE.test(name3)) push(wbClientExeInInstallDir(join(p2, name3)));
             }
           }
         }
@@ -1436,17 +1522,37 @@ function workBuddyStaticCandidates() {
   if (process.env.WORKBUDDY_APP_EXECUTABLE) out.push(process.env.WORKBUDDY_APP_EXECUTABLE);
   if (process.platform === 'win32') {
     const names = ['WorkBuddy.exe', 'WorkBuddyAI.exe', 'CodeBuddy.exe'];
+    /*
+     * 5.12+ 的分版本布局：`<install>\versions\<ver>\WorkBuddy-app.exe`。
+     * 只列已知版本号会随升级失效，所以除了拼常见版本号，也把「安装根下的
+     * versions 目录」整个交给 wbVersionedExeInDir 现读（见下面的循环）。
+     * 顺序上 -app.exe 排在启动器前：它才是能取到 at-rest 密钥的 Electron 宿主。
+     */
+    const appNames = ['WorkBuddy-app.exe', 'WorkBuddyAI-app.exe', 'CodeBuddy-app.exe'];
     for (const root of [
       process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Programs'),
       process.env.ProgramFiles,
       process.env['ProgramFiles(x86)'],
     ].filter(Boolean)) {
       for (const dir of ['WorkBuddy', 'WorkBuddy AI', 'WorkBuddyAI', 'CodeBuddy']) {
-        for (const name of names) out.push(join(root, dir, name));
+        const install = join(root, dir);
+        const versioned = wbVersionedExeInDir(install);
+        if (versioned) out.push(versioned);
+        for (const name of appNames) out.push(join(install, name));
+        for (const name of names) out.push(join(install, name));
       }
     }
+    for (const base of [
+      process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'Programs', 'WorkBuddy'),
+      'E:\\App\\WorkBuddy',
+    ].filter(Boolean)) {
+      const versioned = wbVersionedExeInDir(base);
+      if (versioned) out.push(versioned);
+    }
+    out.push('E:\\App\\WorkBuddy\\WorkBuddy-app.exe');
     out.push('E:\\App\\WorkBuddy\\WorkBuddy.exe');
     out.push('E:\\App\\WorkBuddy\\WorkBuddyAI.exe');
+    out.push('D:\\App\\WorkBuddy\\WorkBuddy-app.exe');
     out.push('D:\\App\\WorkBuddy\\WorkBuddy.exe');
   } else if (process.platform === 'darwin') {
     for (const app of [
@@ -1647,7 +1753,7 @@ function wbExtractExePaths(signal) {
         push(exe);
         continue;
       }
-      const hit = wbExeInDir(dirname(exe)); // 卸载器与客户端同目录
+      const hit = wbClientExeInInstallDir(dirname(exe)); // 卸载器/启动器与客户端同目录（或同目录的 versions\）
       if (hit) push(hit);
     }
   }
@@ -3332,11 +3438,12 @@ async function pollDeviceLogin(state) {
     accessToken,
     refreshToken,
     expiresAtMs,
-    refreshExpiresAtMs: 0,
+    refreshExpiresAtMs: refreshExpiryFrom(d, 0),
     domain,
     endpoint: cfg.endpoint,
   });
   pendingLogins.delete(state);
+  clearRefreshFailure(`plugin:${uid}`);
   // 登录是用户的显式动作：没被 env 锁定时，立即让新账号生效（面板会明示）。
   let sourceSwitched = false;
   if (!CREDENTIAL_SOURCE_PINNED) {
@@ -3370,27 +3477,206 @@ const refreshFailedAt = new Map();
 const refreshInFlight = new Map();
 const refreshKeyOf = (auth) => `${auth.source || 'desktop'}:${auth.uid || auth.userId || ''}`;
 
-/** 单飞入口：同飞（同来源同账号）的调用方拿到**同一个** promise。 */
-function refreshAuth(auth) {
-  if (!auth.refresh) return Promise.resolve(null);
+/* ── 续期失败状态：区分「永久失效（需重新登录）」与「临时故障（指数退避）」 ──
+ *
+ * 旧实现只有 15 秒冷却：refresh token 已被上游撤销的账号，会被聊天 401 重试、
+ * 目录刷新（每 30s）、积分轮询、自动签到和主动续期定时器反复打到上游，日志里
+ * 一天几千条 401。这里把永久失效记到内存 + RUNTIME_DATA_DIR/refresh-state.json，
+ * 让所有调用方在入口短路；临时错误按指数退避。
+ *
+ * 状态里绝不存令牌：只存 refresh token 的 sha256 前 16 位作为指纹。用户重新
+ * 登录（refresh token 换了）指纹对不上，标记自动失效，不需要重启桥。
+ */
+const refreshFailure = new Map(); // key -> { permanent, at, retryAt, attempts, code, reason, fp }
+let refreshStateLoaded = false;
+const refreshStateFile = () => join(RUNTIME_DATA_DIR, 'refresh-state.json');
+const refreshTokenFingerprint = (auth) => {
+  const t = String(auth?.refresh || '');
+  return t ? createHash('sha256').update(t, 'utf8').digest('hex').slice(0, 16) : '';
+};
+function loadRefreshState() {
+  if (refreshStateLoaded) return;
+  refreshStateLoaded = true;
+  try {
+    const raw = JSON.parse(readFileSync(refreshStateFile(), 'utf8'));
+    for (const [key, st] of Object.entries(raw?.entries || {})) {
+      if (!st || typeof st !== 'object' || st.permanent !== true) continue;
+      if (!(Number(st.at) > 0) || Date.now() - Number(st.at) > 45 * 24 * 3600 * 1000) continue;
+      refreshFailure.set(key, { ...st, attempts: Number(st.attempts) || 0 });
+    }
+  } catch { /* 没有文件 / 读坏了：当作没有状态 */ }
+}
+function persistRefreshState() {
+  try {
+    const entries = {};
+    for (const [key, st] of refreshFailure) {
+      if (st?.permanent) entries[key] = st;
+    }
+    mkdirSync(RUNTIME_DATA_DIR, { recursive: true });
+    writeFileAtomic(refreshStateFile(), JSON.stringify({ version: 1, entries }, null, 2), 0o600);
+  } catch (e) { log('refresh state persist failed', shortError(e?.message || e, 160)); }
+}
+/** 当前凭据的续期失败状态（已按 refresh token 指纹校验新鲜度）。 */
+function refreshStateOf(auth) {
+  loadRefreshState();
   const key = refreshKeyOf(auth);
-  if (Date.now() - (refreshFailedAt.get(key) || 0) < REFRESH_COOLDOWN_MS) return Promise.resolve(null);
+  const st = refreshFailure.get(key);
+  if (!st) return null;
+  const fp = refreshTokenFingerprint(auth);
+  if (st.fp && fp && st.fp !== fp) {
+    // 凭据换了（重新登录 / 上游轮换）：旧标记作废
+    refreshFailure.delete(key);
+    persistRefreshState();
+    return null;
+  }
+  return st;
+}
+/** 这份凭据是否已经需要重新登录（续期永久失效 / refresh 本身已过期）。 */
+function authNeedsLogin(auth) {
+  if (!auth || auth.source === 'api-key') return false;
+  const st = refreshStateOf(auth);
+  if (st?.permanent) return true;
+  const exp = Number(auth.refreshExpiresAt) || 0;
+  return exp > 0 && exp < Date.now();
+}
+function clearRefreshFailure(key) {
+  if (!refreshFailure.has(key)) return;
+  refreshFailure.delete(key);
+  persistRefreshState();
+}
+/** 面板/插件展示用的续期状态（不含任何令牌）。 */
+function refreshStatusFor(auth) {
+  if (!auth) return null;
+  const st = refreshStateOf(auth);
+  const refreshExpiresAt = Number(auth.refreshExpiresAt) || 0;
+  if (!st) {
+    return {
+      state: authNeedsLogin(auth) ? 'needs-login' : 'ok',
+      reason: authNeedsLogin(auth) ? 'refresh-expired' : '',
+      at: 0,
+      retryAt: 0,
+      refreshExpiresAt: refreshExpiresAt || 0,
+    };
+  }
+  return {
+    state: st.permanent ? 'needs-login' : 'backoff',
+    reason: st.reason || '',
+    at: Number(st.at) || 0,
+    retryAt: st.permanent ? 0 : Number(st.retryAt) || 0,
+    refreshExpiresAt: refreshExpiresAt || 0,
+  };
+}
+
+/** 刷新响应里的 refresh token 到期时间（兼容秒/毫秒与缺省）。 */
+function refreshExpiryFrom(data, fallback = 0) {
+  const atRaw = Number(data?.refreshExpiresAt);
+  if (atRaw > 0) return atRaw > 1e12 ? atRaw : atRaw * 1000;
+  const sec = Number(data?.refreshExpiresIn);
+  if (sec > 0) return Date.now() + sec * 1000;
+  return Number(fallback) || 0;
+}
+
+const PERMANENT_REFRESH_PATTERN = /invalid[_\s-]?grant|refresh token revoked|refresh token (?:is )?(?:invalid|expired|revoked)|invalid refresh|token revoked|offline user session not found|session (?:expired|invalid)|login (?:expired|invalid)/i;
+/** 把续期失败分为永久失效 / 临时故障。 */
+function classifyRefreshFailure(httpStatus, code, text) {
+  const hay = `${code ?? ''} ${text || ''}`;
+  /*
+   * 「refreshToken is empty」是请求侧漏传了续期令牌，不是用户的令牌被
+   * 撤销：凭据本身可能还有效，下一次请求补上 X-Refresh-Token 即可。
+   * 不能把它写成永久 needsLogin，否则一次偶发的请求格式问题会把账号
+   * 直接踢下线。
+   */
+  if (/refresh\s*token\s+is\s+(?:empty|missing)/i.test(hay)) {
+    return { permanent: false, code: String(code ?? ''), reason: 'refresh-request-invalid' };
+  }
+  if (Number(code) === 12153) return { permanent: true, code: String(code), reason: 'refresh-revoked' };
+  if (PERMANENT_REFRESH_PATTERN.test(hay)) return { permanent: true, code: String(code ?? ''), reason: 'refresh-revoked' };
+  if ((httpStatus === 400 || httpStatus === 401 || httpStatus === 403) && hay.trim()) {
+    return { permanent: true, code: String(code ?? ''), reason: 'refresh-rejected' };
+  }
+  return { permanent: false, code: String(code ?? ''), reason: 'refresh-unavailable' };
+}
+const REFRESH_BACKOFF_BASE_MS = 30 * 1000;
+const REFRESH_BACKOFF_MAX_MS = 30 * 60 * 1000;
+function nextRefreshBackoff(attempts) {
+  return Math.min(REFRESH_BACKOFF_MAX_MS, REFRESH_BACKOFF_BASE_MS * 2 ** Math.min(6, Math.max(0, attempts - 1)));
+}
+
+/**
+ * 续期入口（带结果分类）。返回 `{ ok, next, permanent, blocked, attempted, reason, code }`。
+ * 同飞（同来源同账号）的调用方拿到同一个 promise；`force` 允许绕过退避真正打一次上游，
+ * 但不会绕过在飞请求（并发刷新会轮换 refresh token，让后到的请求拿着已作废的令牌）。
+ */
+async function refreshAuthOutcome(auth, { force = false } = {}) {
+  if (!auth || !auth.refresh) {
+    return { ok: false, next: null, permanent: false, blocked: false, attempted: false, reason: 'no-refresh-token', code: '' };
+  }
+  const key = refreshKeyOf(auth);
+  const now = Date.now();
+  if (!force) {
+    const state = refreshStateOf(auth);
+    if (state?.permanent) {
+      return { ok: false, next: null, permanent: true, blocked: true, attempted: false, reason: state.reason || 'refresh-revoked', code: state.code || '' };
+    }
+    if (state && now < Number(state.retryAt || 0)) {
+      return { ok: false, next: null, permanent: false, blocked: true, attempted: false, reason: 'refresh-backoff', code: state.code || '' };
+    }
+    const rexp = Number(auth.refreshExpiresAt) || 0;
+    if (rexp > 0 && rexp < now) {
+      const rec = { permanent: true, at: now, retryAt: 0, attempts: 0, code: '', reason: 'refresh-expired', fp: refreshTokenFingerprint(auth) };
+      refreshFailure.set(key, rec);
+      persistRefreshState();
+      return { ok: false, next: null, permanent: true, blocked: true, attempted: false, reason: 'refresh-expired', code: '' };
+    }
+  } else {
+    // 手动刷新：清掉临时退避；永久标记保留到这次真正尝试有结果（成功即清除）
+    const previous = refreshFailure.get(key);
+    if (previous && !previous.permanent) refreshFailure.delete(key);
+  }
   const inflight = refreshInFlight.get(key);
   if (inflight) return inflight;
-  const run = doRefreshAuth(auth)
-    .then((next) => {
-      if (next) refreshFailedAt.delete(key);
-      else refreshFailedAt.set(key, Date.now());
-      return next;
-    })
-    .catch((e) => {
-      refreshFailedAt.set(key, Date.now());
-      log('refresh error', e.message);
-      return null;
-    })
-    .finally(() => { refreshInFlight.delete(key); });
+  const run = (async () => {
+    let result;
+    try { result = await doRefreshAuth(auth); }
+    catch (e) {
+      log('refresh error', shortError(e?.message || e || '', 200));
+      result = { ok: false, permanent: false, code: '', reason: 'refresh-network' };
+    }
+    if (result?.superseded) {
+      return { ok: false, next: null, permanent: false, blocked: false, attempted: true, reason: 'refresh-superseded', code: '' };
+    }
+    if (result?.ok && result.next) {
+      refreshFailure.delete(key);
+      persistRefreshState();
+      refreshFailedAt.delete(key);
+      return { ok: true, next: result.next, permanent: false, blocked: false, attempted: true, reason: '', code: '' };
+    }
+    const prev = refreshFailure.get(key);
+    const permanent = result?.permanent === true;
+    if (!permanent && prev?.permanent) {
+      // 手动刷新碰到临时故障：不能把「需要重新登录」擦成未知状态
+      return { ok: false, next: null, permanent: true, blocked: true, attempted: true, reason: prev.reason || 'refresh-revoked', code: prev.code || '' };
+    }
+    const attempts = Number(prev?.attempts || 0) + 1;
+    const now2 = Date.now();
+    const rec = {
+      permanent, at: now2, retryAt: permanent ? 0 : now2 + nextRefreshBackoff(attempts), attempts,
+      code: String(result?.code || ''), reason: String(result?.reason || 'refresh-failed'),
+      fp: refreshTokenFingerprint(auth),
+    };
+    refreshFailure.set(key, rec);
+    refreshFailedAt.set(key, now2);
+    if (permanent) persistRefreshState();
+    else log('refresh deferred', shortError(`${rec.code} ${rec.reason}`.trim(), 160));
+    return { ok: false, next: null, permanent, blocked: false, attempted: true, reason: rec.reason, code: rec.code };
+  })().finally(() => { refreshInFlight.delete(key); });
   refreshInFlight.set(key, run);
   return run;
+}
+
+/** 单飞入口：同飞（同来源同账号）的调用方拿到**同一个** promise。 */
+function refreshAuth(auth, opts = {}) {
+  return refreshAuthOutcome(auth, opts).then((r) => r.next || null);
 }
 
 /** 用 JWT exp 兜底过期时间：上游偶尔不回 expiresIn。 */
@@ -3415,13 +3701,42 @@ async function doRefreshAuth(auth) {
     refreshFilePrint = `${st.mtimeMs}:${st.size}`;
   } catch { /* 文件读不到就不做指纹比对，交给下一次 readStoredAuth */ }
   try {
+    /*
+     * 与官方桌面端刷新流程保持一致（如 WorkBuddyAI 5.13.4 app.asar
+     * main/common2.js refreshSession）：续期令牌走 `X-Refresh-Token` 头，
+     * 并带 `X-Auth-Refresh-Source: plugin`；请求体为空对象。
+     *
+     * 旧实现把 refresh token 放在 `Authorization: Bearer` 里、且不带
+     * `X-Refresh-Token`：国际版网关会把它当成没有传 refreshToken，
+     * 返回 `10001:refreshToken is empty`，随后把本来还能续期的账号
+     * 误标成永久需要重新登录。
+     */
+    const region = upstreamRegion(auth) === 'cn' ? 'cn' : 'global';
+    const cfg = loginRegionConfig(region);
     const res = await fetch(`${auth.endpoint}/v2/plugin/auth/token/refresh`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${auth.refresh}` },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/plain, */*',
+        'X-Requested-With': 'XMLHttpRequest',
+        'User-Agent': LOGIN_UA,
+        Origin: cfg.origin,
+        Referer: `${cfg.origin}/`,
+        'X-Refresh-Token': auth.refresh,
+        'X-Auth-Refresh-Source': 'plugin',
+        'X-CodeBuddy-Request': '1',
+        'Accept-Language': region === 'global' ? 'en-US' : 'zh-CN',
+        ...(auth.userId || auth.uid ? { 'X-User-Id': auth.userId || auth.uid } : {}),
+        ...(auth.domain ? { 'X-Domain': auth.domain } : {}),
+        ...(auth.enterpriseId ? { 'X-Enterprise-Id': auth.enterpriseId } : {}),
+        ...(auth.tenantId ? { 'X-Tenant-Id': auth.tenantId } : {}),
+      },
+      body: '{}',
       signal: AbortSignal.timeout(8000),
     });
     const body = await res.json().catch(() => null);
-    if (!res.ok || !body || body.code !== 0 || !body.data?.accessToken) {
+    const inner = body?.data?.data ?? body?.data;
+    if (!res.ok || !inner || typeof inner !== 'object' || !inner.accessToken) {
       // **绝不打印响应体全文**：失败条件里含 `!res.ok`，也就是说非 2xx 的响应体
       // 仍可能带着 `data.accessToken` —— 而这一行会落进 bridge.log（控制台的日志
       // 面板还会把它显示出来），那就直接违反了「不落盘令牌 / 凭据不落盘」的承诺。
@@ -3430,7 +3745,8 @@ async function doRefreshAuth(auth) {
         ? `${body.code ?? ''} ${body.msg || body.message || ''}`.trim()
         : '';
       log('refresh failed', res.status, shortError(reason || '(no protocol message)'));
-      return null;
+      const cls = classifyRefreshFailure(res.status, body?.code, reason);
+      return { ok: false, next: null, ...cls };
     }
     let currentPrint = '';
     try {
@@ -3440,9 +3756,8 @@ async function doRefreshAuth(auth) {
     if (AUTH_PATH !== refreshAuthPath
       || (refreshFilePrint && currentPrint && refreshFilePrint !== currentPrint)) {
       log('refresh result discarded: login file changed during refresh');
-      return null;
+      return { superseded: true };
     }
-    const now = Date.now();
     let authFileMtimeMs = 0;
     let authFileSize = 0;
     try {
@@ -3452,12 +3767,14 @@ async function doRefreshAuth(auth) {
     } catch { /* 文件暂时不可读：下次 readStoredAuth 会按变更处理 */ }
     memoryAuth = {
       source: 'desktop',
-      access: body.data.accessToken,
-      refresh: body.data.refreshToken || auth.refresh,
+      access: inner.accessToken,
+      refresh: typeof inner.refreshToken === 'string' && inner.refreshToken
+        ? inner.refreshToken
+        : auth.refresh,
       // 上游偶尔不回 expiresIn：按 JWT exp 兜底，否则有效期=now，下一次读取
       // 会丢弃这个新令牌、拿旧令牌再刷一次（每请求一刷）。
-      expiresAt: expiryFromToken(body.data.accessToken, body.data.expiresIn),
-      refreshExpiresAt: now + Number(body.data.refreshExpiresIn || 0) * 1000,
+      expiresAt: expiryFromToken(inner.accessToken, inner.expiresIn),
+      refreshExpiresAt: refreshExpiryFrom(inner, auth.refreshExpiresAt),
       userId: auth.userId,
       enterpriseId: auth.enterpriseId,
       tenantId: auth.tenantId,
@@ -3473,10 +3790,10 @@ async function doRefreshAuth(auth) {
     // 代码不该长得像在回写。
     logWriteBackSkipped();
     log('refreshed access token (in memory; file untouched)');
-    return memoryAuth;
+    return { ok: true, next: memoryAuth, permanent: false, code: '', reason: '' };
   } catch (e) {
-    log('refresh error', e.message);
-    return null;
+    log('refresh error', shortError(e?.message || e || '', 200));
+    return { ok: false, next: null, permanent: false, code: '', reason: 'refresh-network' };
   }
 }
 
@@ -3508,8 +3825,11 @@ async function doRefreshPluginAuth(auth) {
   });
   const inner = parsed?.data?.data ?? parsed?.data;
   if (!res.ok || !inner?.accessToken) {
-    log('plugin refresh failed', res.status, shortError(parsed?.msg || text, 200));
-    return null;
+    const code = parsed?.code ?? inner?.code ?? '';
+    const msg = parsed?.msg || parsed?.message || '';
+    log('plugin refresh failed', res.status, shortError(`${code} ${msg}`.trim() || '(no protocol message)', 200));
+    const cls = classifyRefreshFailure(res.status, code, `${code} ${msg}`);
+    return { ok: false, next: null, ...cls };
   }
   const access = String(inner.accessToken);
   const refresh = typeof inner.refreshToken === 'string' && inner.refreshToken ? inner.refreshToken : auth.refresh;
@@ -3518,6 +3838,7 @@ async function doRefreshPluginAuth(auth) {
     access,
     refresh,
     expiresAt: expiryFromToken(access, inner.expiresIn),
+    refreshExpiresAt: refreshExpiryFrom(inner, auth.refreshExpiresAt),
   };
   try {
     await savePluginCredential({
@@ -3528,7 +3849,7 @@ async function doRefreshPluginAuth(auth) {
       accessToken: next.access,
       refreshToken: next.refresh,
       expiresAtMs: next.expiresAt,
-      refreshExpiresAtMs: 0,
+      refreshExpiresAtMs: next.refreshExpiresAt,
       domain: auth.domain || cfg.domain,
       endpoint: auth.endpoint,
     });
@@ -3537,7 +3858,7 @@ async function doRefreshPluginAuth(auth) {
     // 持久化失败不影响本次调用（内存里已有新令牌）；下次重启会退回旧令牌并再试刷新。
     log('plugin credential persist failed', shortError(e?.message || e, 200));
   }
-  return next;
+  return { ok: true, next, permanent: false, code: '', reason: '' };
 }
 
 /** 说明性日志：刷新出的令牌只留内存，登录文件归桌面端所有。 */
@@ -4870,7 +5191,8 @@ async function searchUpstream(auth, requestBody, conversationId, clientSignal) {
   let currentAuth = auth;
   let result = await attempt(currentAuth);
   if ((result.res.status === 401 || result.res.status === 403)
-    && currentAuth.source !== 'api-key' && currentAuth.refresh) {
+    && currentAuth.source !== 'api-key' && currentAuth.refresh
+    && !authNeedsLogin(currentAuth)) {
     const next = await refreshAuth(currentAuth).catch(() => null);
     if (next) {
       currentAuth = next;
@@ -4881,7 +5203,7 @@ async function searchUpstream(auth, requestBody, conversationId, clientSignal) {
     const alt = await resolveCredentialAlternative(currentAuth).catch(() => null);
     if (alt) {
       let fresh = alt;
-      if (fresh.refresh && fresh.expiresAt - REFRESH_SKEW_MS < Date.now()) {
+      if (fresh.refresh && !authNeedsLogin(fresh) && fresh.expiresAt - REFRESH_SKEW_MS < Date.now()) {
         const next = await refreshAuth(fresh).catch(() => null);
         if (next) fresh = next;
       }
@@ -5634,7 +5956,28 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
 
   // 凭据来源：api-key（显式覆盖）→ 桌面端 → 插件登录（auto，见 resolveAuth）。
   let auth = await resolveAuth();
+  /*
+   * 续期令牌已被上游永久撤销/拒绝：这份凭据已经没救了。哪怕访问令牌的
+   * 本地过期时间看起来还没到，上游会话已经失效，继续发请求只会白白多一次
+   * 401；以后每次对话都该直接得到 needsLogin，而不是反复打上游。
+   */
+  if (auth.source !== 'api-key' && refreshStateOf(auth)?.permanent === true) {
+    throw Object.assign(
+      new Error('登录凭据已失效（续期令牌被上游撤销或过期），需要重新登录'),
+      { code: 'AUTH_NEEDS_LOGIN', status: 401, needsLogin: true },
+    );
+  }
   if (auth.source !== 'api-key' && auth.refresh && auth.expiresAt - REFRESH_SKEW_MS < Date.now()) {
+    if (authNeedsLogin(auth)) {
+      /*
+       * 续期令牌已永久失效（撤销/过期），访问令牌也过了可用窗口：
+       * 这条凭据无论怎样都会 401。直接给出明确结论，不再打上游、不再刷新。
+       */
+      throw Object.assign(
+        new Error('登录凭据已失效（续期令牌被上游撤销或过期），需要重新登录'),
+        { code: 'AUTH_NEEDS_LOGIN', status: 401, needsLogin: true },
+      );
+    }
     const next = await refreshAuth(auth);
     if (next) auth = next;
   }
@@ -5701,7 +6044,8 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
   };
 
   let res = await attemptWithStaleRetry(auth);
-  if (auth.source !== 'api-key' && (res.status === 401 || res.status === 403) && auth.refresh) {
+  if (auth.source !== 'api-key' && (res.status === 401 || res.status === 403) && auth.refresh
+    && !authNeedsLogin(auth)) {
     const next = await refreshAuth(auth);
     if (next) { auth = next; res = await attemptWithStaleRetry(auth); }
   }
@@ -5715,7 +6059,7 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
     const alt = await resolveCredentialAlternative(auth).catch(() => null);
     if (alt) {
       let fresh = alt;
-      if (fresh.refresh && fresh.expiresAt - REFRESH_SKEW_MS < Date.now()) {
+      if (fresh.refresh && !authNeedsLogin(fresh) && fresh.expiresAt - REFRESH_SKEW_MS < Date.now()) {
         const next = await refreshAuth(fresh).catch(() => null);
         if (next) fresh = next;
       }
@@ -5782,8 +6126,18 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
   for (let i = 0; UPSTREAM_5XX_RETRY_STATUSES.has(res.status) && i < UPSTREAM_5XX_RETRIES; i += 1) {
     const text = await res.text().catch(() => '');
     if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter };
-    const wait = UPSTREAM_5XX_RETRY_DELAY_MS * (i + 1);
-    log(`upstream ${res.status}, bridge retries in ${wait}ms (${i + 1}/${UPSTREAM_5XX_RETRIES})`);
+    /*
+     * 等多久：**优先听上游的**。
+     *
+     * 模型服务的 5xx 会带 `retry_policy.retry_after`（秒），实测 10s 就够。
+     * 原先这里只按写死的 500ms×(i+1) 退避，等于明知上游说"10 秒后再来"
+     * 却 0.5 秒就撞回去 —— 同一次抖动被浪费掉，用户直接看到失败
+     * （2026-12-08 14:45–14:52 所有账号同时报错的现场就是这样）。
+     * 没给提示时仍按原来的短退避走，不会有额外等待。
+     */
+    const hinted = upstreamRetryAfterMs(res, text);
+    const wait = Math.min(hinted ?? UPSTREAM_5XX_RETRY_DELAY_MS * (i + 1), UPSTREAM_5XX_RETRY_MAX_WAIT_MS);
+    log(`upstream ${res.status}, bridge retries in ${wait}ms (${i + 1}/${UPSTREAM_5XX_RETRIES})${hinted ? ' [retry_after]' : ''}`);
     if (wait > 0) await sleep(wait);
     if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter };
     res = await attemptWithStaleRetry(auth);
@@ -9235,6 +9589,53 @@ function resetUsageLedger() {
 const QUOTA_SNAPSHOT_INTERVAL_MS = numEnv('WORKBUDDY_QUOTA_SNAPSHOT_MS', 3600000, { min: 0 });
 const QUOTA_HISTORY_MAX_LINES = 4000;
 let lastQuotaSnapshot = { at: 0, account: '' };
+/**
+ * 最近一次**成功**读到的余额（内存，按账号）。
+ *
+ * ## 为什么要有它（2026-12-07 真实故障）
+ *
+ * 计费网关 `get-user-resource` 会间歇性地在传输层直接失败
+ * （`TypeError: fetch failed`，80~600ms 内就回），同一时刻 chat / checkin
+ * 都正常 —— 也就是上游自己的抖动，不是凭据或网络配置问题。
+ * `fetchQuota` 对这种失败**没有任何重试**（chat 那条路有 5xx 重试，这条没有），
+ * 于是 `/v1/quota` 回 502，插件面板上这个号就显示「—」，
+ * 而两分钟前同一接口明明还拿到了数。
+ *
+ * 余额变化很慢（只有对话/生成才扣），拿几分钟内的旧值展示远好于显示空。
+ * 这里存最近一次成功结果，上游瞬时失败时回它，并带 `stale: true`
+ * 与 `staleMs` 让调用方知道这是旧值 —— 不冒充实时。
+ *
+ * 上限 30 分钟：超过这个窗口的旧值不再回，宁可报错，免得用户对着一个
+ * 早就过期的余额做决策。
+ */
+const QUOTA_FALLBACK_MAX_AGE_MS = numEnv('WORKBUDDY_QUOTA_FALLBACK_MAX_AGE_MS', 30 * 60 * 1000, { min: 0 });
+/** 传输层瞬时失败后、重试前的等待（毫秒）。 */
+const QUOTA_RETRY_DELAY_MS = numEnv('WORKBUDDY_QUOTA_RETRY_MS', 300, { min: 0 });
+/** 最多重试几次（不含首发）。 */
+const QUOTA_RETRY_TIMES = numEnv('WORKBUDDY_QUOTA_RETRY_TIMES', 2, { min: 0 });
+const lastGoodQuota = new Map(); // account → { at, quota }
+function rememberGoodQuota(quota, auth) {
+  const account = auth?.userId || auth.uid || '';
+  if (!quota || typeof quota.total !== 'number' || quota.total < 0 || !account) return;
+  lastGoodQuota.set(account, { at: Date.now(), quota });
+}
+function recentGoodQuota(auth) {
+  const account = auth?.userId || auth.uid || '';
+  const hit = account ? lastGoodQuota.get(account) : null;
+  if (!hit) return null;
+  if (QUOTA_FALLBACK_MAX_AGE_MS > 0 && Date.now() - hit.at > QUOTA_FALLBACK_MAX_AGE_MS) {
+    lastGoodQuota.delete(account);
+    return null;
+  }
+  return hit;
+}
+/** 传输层瞬时失败（fetch failed / ECONNRESET / 超时）—— 值得重试；HTTP 4xx/5xx 由各自调用方判断。 */
+const isTransientFetchError = (e) => {
+  const msg = String(e?.message || e || '');
+  const code = String(e?.cause?.code || e?.code || '');
+  if (/fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|EPIPE|UND_ERR|other side closed|aborted/i.test(msg + ' ' + code)) return true;
+  return e?.name === 'TimeoutError' || e?.name === 'AbortError';
+};
 function quotaHistoryFile() {
   return process.env.WORKBUDDY_QUOTA_HISTORY_FILE
     || join(RUNTIME_DATA_DIR, 'quota-history.jsonl');
@@ -9939,6 +10340,15 @@ async function fetchCatalog(generation = catalogGeneration) {
   let hardError = false;
   try {
     let auth = await resolveAuth();
+    if (authNeedsLogin(auth)) {
+      /*
+       * 续期令牌已永久失效（撤销 / 过期）：目录端点再打也只会 401。
+       * 拉长负缓存（至少 10 分钟），避免每 30 秒继续打上游；用户重新登录后
+       * invalidateCatalogCache() 会把重试时间归零并立即刷新。
+       */
+      catalogNextRetryAt = Date.now() + Math.max(CATALOG_RETRY_MS * 20, 10 * 60 * 1000);
+      return { models: catalogCache.models, upstreamOk: false };
+    }
     const shape = { paths: catalogPathsFor(), sources: {}, model: [] };
     const merged = new Map();
     /**
@@ -9966,18 +10376,20 @@ async function fetchCatalog(generation = catalogGeneration) {
          * 再接管到插件凭据，目录永远建不起来。
          */
         if ((res.status === 401 || res.status === 403) && merged.size === 0) {
-          const refreshed = await refreshAuth(auth).catch(() => null);
-          if (refreshed) {
-            auth = refreshed;
-            log('catalog auth expired, retried after token refresh');
-            res = await doFetch();
+          if (!authNeedsLogin(auth)) {
+            const refreshed = await refreshAuth(auth).catch(() => null);
+            if (refreshed) {
+              auth = refreshed;
+              log('catalog auth expired, retried after token refresh');
+              res = await doFetch();
+            }
           }
           // 同账号的另一条凭据可以接管；不同账号默认不接管（见 resolveCredentialAlternative）。
           if (res.status === 401 || res.status === 403) {
             const alt = await resolveCredentialAlternative(auth).catch(() => null);
             if (alt) {
               let fresh = alt;
-              if (fresh.refresh && fresh.expiresAt - REFRESH_SKEW_MS < Date.now()) {
+              if (fresh.refresh && !authNeedsLogin(fresh) && fresh.expiresAt - REFRESH_SKEW_MS < Date.now()) {
                 const next = await refreshAuth(fresh).catch(() => null);
                 if (next) fresh = next;
               }
@@ -10705,6 +11117,16 @@ async function handleCheckinAccounts(req, res, claim) {
   const totals = { accounts: accounts.length, claimed: 0, already: 0, failed: 0, skipped: 0, credit: 0 };
   for (const account of accounts) {
     const row = accountCheckinRow(account, current?.userId);
+    /*
+     * 当前桥正在用的账号（按 uid 对齐）优先用当前凭据，而不是本地 .info 文件里的
+     * 旧快照。两种来源指向同一账号时，本地文件可能是旧令牌；签到查询/领取失败后
+     * 就会被界面误显示成「未签」，与 /v1/checkin 的源数据相反。
+     */
+    const useAuth = current && String(current.userId || '') === String(account.userId || '')
+      ? current
+      : account;
+    row.expiresAt = Number(useAuth.expiresAt || row.expiresAt || 0);
+    row.expired = row.expiresAt > 0 ? row.expiresAt <= Date.now() : false;
     if (row.expired) {
       row.error = '登录已过期，请在客户端重新登录';
       totals.failed += 1;
@@ -10713,7 +11135,7 @@ async function handleCheckinAccounts(req, res, claim) {
     }
     if (claim) {
       try {
-        const result = await claimDailyCheckin(account);
+        const result = await claimDailyCheckin(useAuth);
         row.claim = result;
         if (result.already) totals.already += 1;
         else { totals.claimed += 1; totals.credit += Number(result.credit) || 0; }
@@ -10734,7 +11156,7 @@ async function handleCheckinAccounts(req, res, claim) {
       }
     }
     try {
-      row.status = await fetchCheckinStatus(account);
+      row.status = await fetchCheckinStatus(useAuth);
       /*
        * 只读接口也要标出「这个账号没有签到活动」。
        *
@@ -10746,7 +11168,10 @@ async function handleCheckinAccounts(req, res, claim) {
         row.noActivity = true;
         if (!claim) totals.skipped += 1;
       }
-    } catch { /* 状态是附加信息，取不到就留空，不影响领取结论 */ }
+    } catch (e) {
+      // 状态是附加信息，不阻断领取；但把原因带出去，界面不能把「查失败」显示成「未签」。
+      row.statusError = shortError(e.message || String(e));
+    }
     rows.push(row);
   }
   return json(res, 200, { ok: true, claim, totals, accounts: rows });
@@ -10789,7 +11214,15 @@ function maybeAutoCheckin() {
   autoCheckinTries += 1;
   autoCheckinInflight = (async () => {
     try {
-      const claim = await claimDailyCheckin(await resolveAuth());
+      const autoCheckinAuth = await resolveAuth();
+      if (authNeedsLogin(autoCheckinAuth)) {
+        // 续期令牌已失效：签到只会再打一次上游拿 401，当天收工等重新登录
+        autoCheckinState = { at: new Date().toISOString(), result: 'needs-login' };
+        autoCheckinDoneDay = localDay(Date.now());
+        log('auto checkin skipped: re-login required');
+        return;
+      }
+      const claim = await claimDailyCheckin(autoCheckinAuth);
       autoCheckinState = {
         at: new Date().toISOString(),
         // 上游「已签到」是成功，不是失败（复用 claimDailyCheckin 的幂等语义）
@@ -10835,6 +11268,40 @@ function maybeAutoCheckin() {
  * 间隔取 1 小时与失败冷却同频：`maybeAutoCheckin` 自己会挡掉重复调用
  * （当天成功过、超次数、冷却中都会直接返回），这里不需要再判。
  */
+/**
+ * 令牌主动续期 tick。
+ *
+ * 判据是「剩余寿命 < LEAD」而不是「已过期」：等到过期那一刻，上游可能
+ * 已经把续期窗口收窄，早一点续成功率更高。默认每 10 分钟看一次、剩 12
+ * 小时就续。
+ *
+ * 失败不重试、不吵：下一次 tick 会再来一次；真正续不动的原因（续期令牌
+ * 被撤销）会落一行 log，那才是要人来处理的情况。
+ */
+function startTokenRefreshTimer() {
+  if (!TOKEN_REFRESH_ENABLED) return;
+  const tick = async () => {
+    try {
+      const auth = await resolveAuth();
+      if (!auth.refresh) return;
+      if (authNeedsLogin(auth)) return; // 永久失效：等人重新登录，不再打上游
+      const remain = (Number(auth.expiresAt) || 0) - Date.now();
+      if (remain > TOKEN_REFRESH_LEAD_MS) return;
+      const outcome = await refreshAuthOutcome(auth);
+      if (outcome.ok) {
+        invalidateCatalogCache();
+        log(`token auto-refresh ok (was ${Math.max(0, Math.round(remain / 60000))} min left)`);
+      } else if (outcome.permanent) {
+        log('token auto-refresh stopped: refresh token revoked, re-login required');
+      } else if (!outcome.blocked) {
+        log('token auto-refresh failed: refresh token may be revoked (re-login required)');
+      }
+    } catch { /* 凭据暂时读不出：下一次 tick 再说 */ }
+  };
+  setTimeout(tick, TOKEN_REFRESH_KICK_MS).unref?.();
+  setInterval(tick, TOKEN_REFRESH_INTERVAL_MS).unref?.();
+}
+
 function startAutoCheckinTimer() {
   if (!AUTO_CHECKIN_ENABLED) return;
   // 启动后先等一会儿再试：上游连接预热与目录抓取都在开头，别挤在一起。
@@ -10998,7 +11465,14 @@ async function fetchQuota(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
 
   const body = await res.json().catch(() => null);
   if (!res.ok || !body || body.code !== 0) {
-    throw new Error((body && (body.msg || body.message)) || `HTTP ${res.status}`);
+    const err = new Error((body && (body.msg || body.message)) || `HTTP ${res.status}`);
+    /*
+     * 带上状态码：调用方（/v1/quota）要靠它区分「令牌过期，值得续期重试」
+     * 和「重试也没用的业务错误」。401 的响应体常常是一整段 HTML，
+     * res.json() 会失败，此时 message 只有 "HTTP 401"，靠正则匹配不可靠。
+     */
+    err.httpStatus = res.status;
+    throw err;
   }
 
   const accounts = body?.data?.Response?.Data?.Accounts;
@@ -11550,16 +12024,23 @@ async function handleRequest(req, res) {
             userId: a.userId || a.uid || '',
             enterpriseId: a.enterpriseId || '',
             tenantId: a.tenantId || '',
+            region: upstreamRegion(a),
+            domain: pickUpstream(a.domain) || a.domain || '',
             endpoint: a.endpoint || '',
             expiresAt: a.expiresAt ? new Date(a.expiresAt).toISOString() : '',
             changedAt: authIdentity.changedAt ? new Date(authIdentity.changedAt).toISOString() : '',
           },
+          needsLogin: authNeedsLogin(a),
+          refresh: refreshStatusFor(a),
           desktopUserId,
         });
       } catch (e) {
         return json(res, 503, {
           ok: false,
           error: e.message,
+          needsLogin: true,
+          region: '',
+          refresh: null,
           pid: process.pid,
           build: BRIDGE_BUILD,
           authFile: AUTH_PATH,
@@ -11619,12 +12100,19 @@ async function handleRequest(req, res) {
           expiresAt: a.expiresAt ? new Date(a.expiresAt).toISOString() : '',
           expired: a.expiresAt ? a.expiresAt < Date.now() : false,
           changedAt: authIdentity.changedAt ? new Date(authIdentity.changedAt).toISOString() : '',
+          region,
+          domain: pickUpstream(a.domain) || '',
+          needsLogin: authNeedsLogin(a),
+          refresh: refreshStatusFor(a),
         };
       } catch (e) {
         // 带上 pid：未登录/凭据异常时 stop() 也要能停掉自己的进程（否则用户点停止只会得到一个假错误）
         return json(res, 503, {
           ok: false, error: e.message, authFile: AUTH_PATH, pid: process.pid,
           build: BRIDGE_BUILD,
+          region,
+          needsLogin: true,
+          refresh: null,
           ...(AUTH_PATH !== AUTH_PINNED_PATH ? { authFilePinned: AUTH_PINNED_PATH, authFollow: true } : {}),
           startedAt: new Date(STARTED_AT).toISOString(),
           credential: await credentialStatus(),
@@ -11632,7 +12120,9 @@ async function handleRequest(req, res) {
       }
       // 这里**绝不能等上游**：控制台的探测超时是 4 秒，冷缓存时抓目录要好几秒，
       // 一旦超时就会被误判成「桥未运行」。有缓存立刻答，没有或过期都只触发后台刷新。
-      if (!catalogCache.models.length) {
+      if (auth?.needsLogin) {
+        // 续期令牌已失效：后台目录刷新只会白打上游并反复 401，等人重新登录
+      } else if (!catalogCache.models.length) {
         // 冷目录 + 刚失败过：别让每次健康探测都再打一轮上游（负缓存）。
         if (Date.now() >= catalogNextRetryAt) refreshCatalog();
       } else if (Date.now() - catalogCache.at > CATALOG_TTL_MS) {
@@ -11647,6 +12137,10 @@ async function handleRequest(req, res) {
         startedAt: new Date(STARTED_AT).toISOString(),
         uptimeMs: Date.now() - STARTED_AT,
         auth,
+        region,
+        domain: pickUpstream(auth?.domain) || '',
+        needsLogin: auth ? auth.needsLogin === true : false,
+        refresh: auth ? auth.refresh : null,
         // 最近 10 分钟「最终返回给客户端的 429」按账号+模型计数（runtime only）
         rateLimit: rateLimitSummary(auth ? { source: auth.source, uid: auth.userId } : null),
         authFile: AUTH_PATH,
@@ -11809,6 +12303,54 @@ async function handleRequest(req, res) {
         return json(res, 200, { ok: true, ...await credentialStatus() });
       } catch (e) {
         return json(res, 400, { ok: false, error: e.message });
+      }
+    }
+
+    /*
+     * 立刻续期一次（面板「刷新令牌」按钮 / 排查用）。
+     *
+     * 自动续期只在「用到」或「临近过期」时发生。用户在面板上看到某一行
+     * 令牌将到期、或刚重新登录回来想立刻确认时，需要一个当场就能踢一脚的
+     * 入口 —— 而不是等下一次对话。
+     */
+    if (url.pathname === '/v1/auth/refresh' && req.method === 'POST') {
+      try {
+        const current = await resolveAuth();
+        if (!current.refresh) {
+          return json(res, 200, {
+            ok: false,
+            source: current.source || '',
+            reason: 'no-refresh-token',
+            error: '这份凭据没有续期令牌（桌面登录 / api-key），只能重新登录',
+          });
+        }
+        const before = Number(current.expiresAt) || 0;
+        const outcome = await refreshAuthOutcome(current, { force: true });
+        if (!outcome.ok || !outcome.next) {
+          const permanent = outcome.permanent === true;
+          return json(res, 200, {
+            ok: false,
+            source: current.source || '',
+            reason: permanent ? 'refresh-rejected' : (outcome.reason || 'refresh-failed'),
+            needsLogin: permanent,
+            retryAfterMs: permanent ? 0 : Math.max(0, Number(refreshStateOf(current)?.retryAt || 0) - Date.now()),
+            error: permanent
+              ? '续期被上游拒绝：续期令牌已失效，需要重新登录'
+              : '续期请求暂时失败（网络或上游故障），可稍后重试',
+          });
+        }
+        const next = outcome.next;
+        /* 续期可能带回新的账号/区域信息，目录缓存要作废 */
+        invalidateCatalogCache();
+        return json(res, 200, {
+          ok: true,
+          refreshed: true,
+          source: next.source || '',
+          expiresAt: next.expiresAt ? new Date(next.expiresAt).toISOString() : '',
+          extendedMs: Math.max(0, (Number(next.expiresAt) || 0) - before),
+        });
+      } catch (e) {
+        return json(res, 200, { ok: false, error: String(e?.message || e).slice(0, 300) });
       }
     }
 
@@ -12242,13 +12784,41 @@ async function handleRequest(req, res) {
          * 旧账号的值还挂着（issue #6 的「账号新、余额旧」）。带 account 后，
          * 缓存可以按身份作废，而不是靠某个进程记得去 invalidate。
          */
-        const auth = await resolveAuth();
-        const quota = await fetchQuota(auth);
-        return json(res, 200, {
+        let auth = await resolveAuth();
+        const account = auth.userId || auth.uid || '';
+        /*
+         * 续期令牌已永久失效：不再打上游取余额（只会 401），直接回最近一次
+         * 成功值或明确失败。重新登录后凭据指纹变化，本标记自动作废。
+         */
+        if (authNeedsLogin(auth)) {
+          const cached = recentGoodQuota(auth);
+          if (cached) {
+            return json(res, 200, {
+              ok: true, ...cached.quota, account, source: auth.source,
+              stale: true, staleMs: Date.now() - cached.at,
+              staleError: '续期令牌已失效，需要重新登录', needsLogin: true,
+              history: readQuotaHistory(7)
+                .filter((row) => !row.account || row.account === account)
+                .filter((row) => Number(row.total) >= 0),
+              snapshotIntervalMs: QUOTA_SNAPSHOT_INTERVAL_MS,
+            });
+          }
+          return json(res, 502, { ok: false, needsLogin: true, error: '续期令牌已失效，需要重新登录' });
+        }
+        const historyRows = () => readQuotaHistory(7)
+          .filter((row) => !row.account || row.account === account)
+          .filter((row) => Number(row.total) >= 0);
+        const respond = (quota, stale) => json(res, 200, {
           ok: true,
           ...quota,
-          account: auth.userId || auth.uid || '',
+          account,
           source: auth.source,
+          /*
+           * `stale: true` = 这次上游读取失败、返回的是最近一次成功值（见
+           * `lastGoodQuota`）。面板据此把数字标成旧值而不是当成实时余额；
+           * `staleMs` 是那个值距今多久。实时读取成功时这两个字段不出现。
+           */
+          ...(stale ? { stale: true, staleMs: Date.now() - stale.at, staleError: stale.error } : {}),
           // 账实核对：最近 7 天的余额快照 + 采集间隔。页面用首尾快照对比
           // 本地账本；不足两条时显示“—”，不拿单点冒充变化。
           /*
@@ -12258,11 +12828,57 @@ async function handleRequest(req, res) {
            * 不限量账号的 -1 也要滤掉：老版本可能已经写入过，两个 -1 相减
            * 会得到 0，看起来像"余额没动过"。
            */
-          history: readQuotaHistory(7)
-            .filter((row) => !row.account || row.account === (auth.userId || auth.uid || ''))
-            .filter((row) => Number(row.total) >= 0),
+          history: historyRows(),
           snapshotIntervalMs: QUOTA_SNAPSHOT_INTERVAL_MS,
         });
+        /*
+         * 传输层瞬时失败 → 短重试；仍失败 → 回最近一次成功值（≤30 分钟）。
+         *
+         * 只对 `isTransientFetchError` 重试：HTTP 401/403（凭据失效）、
+         * `code !== 0` 的业务错误重发也是一样的结果，重试只会拖慢面板。
+         */
+        let quota = null;
+        let lastError = null;
+        /*
+         * 401/403 = 访问令牌过期。对话接口早就会「续期后重放」，积分接口原先
+         * 不会：于是一个只被面板轮询、从不跑对话的号，令牌一过期积分就永远
+         * 空白，而账号本身是好的。这里补一次续期 + 重试，只续一次。
+         */
+        let quotaRefreshed = false;
+        for (let attempt = 0; attempt <= QUOTA_RETRY_TIMES; attempt += 1) {
+          if (attempt > 0 && QUOTA_RETRY_DELAY_MS > 0) {
+            await new Promise((r) => setTimeout(r, QUOTA_RETRY_DELAY_MS * attempt));
+          }
+          try {
+            quota = await fetchQuota(auth);
+            break;
+          } catch (e) {
+            lastError = e;
+            const expired = e?.httpStatus === 401 || e?.httpStatus === 403;
+            if (expired && !quotaRefreshed && auth.refresh) {
+              quotaRefreshed = true;
+              const outcome = await refreshAuthOutcome(auth).catch(() => ({ ok: false }));
+              if (outcome.ok && outcome.next) {
+                log('quota got 401; refreshed token and retrying');
+                auth = outcome.next;
+                continue;
+              }
+              if (outcome.permanent) log('quota got 401 and refresh token is revoked; re-login required');
+              else if (!outcome.blocked) log('quota got 401 and token refresh failed (temporary)');
+            }
+            if (!isTransientFetchError(e)) break;
+          }
+        }
+        if (quota) {
+          rememberGoodQuota(quota, auth);
+          return respond(quota, null);
+        }
+        const cached = recentGoodQuota(auth);
+        if (cached) {
+          log('quota upstream failed; serving recent value', `${lastError?.message || lastError} (age ${Math.round((Date.now() - cached.at) / 1000)}s)`);
+          return respond(cached.quota, { ...cached, error: String(lastError?.message || lastError) });
+        }
+        return json(res, 502, { ok: false, error: lastError?.message || String(lastError) });
       } catch (e) {
         return json(res, 502, { ok: false, error: e.message });
       }
@@ -13755,6 +14371,23 @@ async function handleRequest(req, res) {
     }
     return json(res, 404, { error: { message: `no route for ${req.method} ${url.pathname}` } });
   } catch (e) {
+    if (e?.code === 'AUTH_NEEDS_LOGIN' || e?.needsLogin === true) {
+      log('request rejected: credential needs re-login (no upstream call made)');
+      if (res.destroyed || res.writableEnded) return;
+      if (!res.headersSent) {
+        return json(res, 401, {
+          error: {
+            message: String(e?.message || '登录凭据已失效，需要重新登录'),
+            type: 'authentication_error',
+            code: 'AUTH_NEEDS_LOGIN',
+            needsLogin: true,
+          },
+          needsLogin: true,
+        }, { 'x-should-retry': 'false' });
+      }
+      try { res.end(); } catch {}
+      return;
+    }
     log('handler error', e.stack || e.message);
     if (res.destroyed || res.writableEnded) return; // 对端已断开：写不出去
     if (!res.headersSent) return json(res, 500, { error: { message: e.message } });
@@ -13864,6 +14497,8 @@ server.listen(PORT, HOST, async () => {
   // 详见 startAutoCheckinTimer 的注释（实测：桥跑了一整天、零模型请求，
   // 结果一次签到都没发生）。
   startAutoCheckinTimer();
+  // 令牌主动续期：与签到一起挂在常驻的那一方（桥），不是控制台。
+  startTokenRefreshTimer();
 });
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
